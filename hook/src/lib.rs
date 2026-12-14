@@ -50,6 +50,7 @@ struct HotConfig {
     disable_dtx: bool,
     apm_stereo_guard: bool,
     verbose_stats: bool,
+    raw_pcm: bool,
     complexity: u8,
     lsb_depth: u8,
 }
@@ -67,6 +68,7 @@ impl HotConfig {
         if cfg.verbose_stats { bits |= 1 << 7; }
         bits |= ((cfg.complexity.min(10) as u64) & 0xFF) << 8;
         bits |= ((cfg.lsb_depth.clamp(8, 24) as u64) & 0xFF) << 16;
+        if cfg.raw_pcm { bits |= 1 << 24; }
         bits
     }
 
@@ -83,6 +85,7 @@ impl HotConfig {
             disable_dtx: (bits & (1 << 5)) != 0,
             apm_stereo_guard: (bits & (1 << 6)) != 0,
             verbose_stats: (bits & (1 << 7)) != 0,
+            raw_pcm: (bits & (1 << 24)) != 0,
             complexity: ((bits >> 8) & 0xFF) as u8,
             lsb_depth: ((bits >> 16) & 0xFF) as u8,
         }
@@ -122,6 +125,7 @@ static TAP_CH_OFF: AtomicUsize = AtomicUsize::new(0x20);
 
 static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
+static APM_RAW_COUNT: AtomicU64 = AtomicU64::new(0);
 static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TAP_DOWNMIX_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -330,7 +334,8 @@ pub(crate) fn update_config(cfg: StereoConfig) {
             || guard.disable_dtx != cfg.disable_dtx
             || guard.complexity != cfg.complexity
             || guard.lsb_depth != cfg.lsb_depth
-            || guard.apm_stereo_guard != cfg.apm_stereo_guard;
+            || guard.apm_stereo_guard != cfg.apm_stereo_guard
+            || guard.raw_pcm != cfg.raw_pcm;
         changed_gain = guard.gain_db != cfg.gain_db;
         *guard = cfg.clone();
     }
@@ -353,7 +358,7 @@ pub(crate) fn update_config(cfg: StereoConfig) {
     }
     if changed_ctl || changed_gain {
         log_line(&format!(
-            "UI config updated: enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} dtx_off={} c={} lsb={} apm_guard={}",
+            "UI config updated: enabled={} bitrate={} gain={:+}dB cbr={} celt={} music={} fullband={} dtx_off={} c={} lsb={} apm_guard={} raw_pcm={}",
             cfg.enabled,
             opus::FIXED_BITRATE_BPS,
             cfg.gain_db,
@@ -364,7 +369,8 @@ pub(crate) fn update_config(cfg: StereoConfig) {
             cfg.disable_dtx,
             cfg.complexity,
             cfg.lsb_depth,
-            cfg.apm_stereo_guard
+            cfg.apm_stereo_guard,
+            cfg.raw_pcm
         ));
     }
 }
@@ -1029,10 +1035,11 @@ unsafe extern "C" fn detour_apm_process_capture(
 
     let frame_idx = APM_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut raw_stereo = [0.0f32; 1920];
-    let guard_stereo = hot.apm_stereo_guard && is_stereo_buf;
+    let raw_pcm = hot.raw_pcm && samples_len <= raw_stereo.len();
+    let guard_stereo = !raw_pcm && hot.apm_stereo_guard && is_stereo_buf;
     let mut in_metrics = (0.0f32, 0.0f32, 0.0f32);
 
-    if guard_stereo {
+    if raw_pcm || guard_stereo {
         let slice = unsafe { core::slice::from_raw_parts(samples_ptr, samples_len) };
         raw_stereo[..samples_len].copy_from_slice(slice);
         in_metrics = stereo_metrics(&raw_stereo[..samples_len]);
@@ -1043,7 +1050,18 @@ unsafe extern "C" fn detour_apm_process_capture(
     let mut out_metrics = (0.0f32, 0.0f32, 0.0f32);
     let mut restored = false;
 
-    if guard_stereo {
+    if raw_pcm {
+        // APM has run, so its speaking detection and level meters saw this frame; only its
+        // processed PCM is dropped in favour of the untouched device input.
+        let out_slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
+        out_metrics = stereo_metrics(out_slice);
+        out_slice.copy_from_slice(&raw_stereo[..samples_len]);
+        if APM_RAW_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
+            log_line(&format!(
+                "APM raw_pcm: bypassing Discord voice processing, encoder gets device PCM (len={samples_len} apm_ch={capture_ch})"
+            ));
+        }
+    } else if guard_stereo {
         let out_slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
         out_metrics = stereo_metrics(out_slice);
         // If input had real L/R stereo separation and APM/Krisp collapsed it to dual-mono
@@ -1066,9 +1084,10 @@ unsafe extern "C" fn detour_apm_process_capture(
             ));
         } else {
             log_line(&format!(
-                "APM [frame={frame_idx}]: ch=2 (apm_ch={capture_ch}) len={samples_len} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total}",
+                "APM [frame={frame_idx}]: ch=2 (apm_ch={capture_ch}) len={samples_len} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total} raw_pcm={raw_pcm} raw_frames={}",
                 in_metrics.0, in_metrics.1, in_metrics.2,
-                out_metrics.0, out_metrics.1, out_metrics.2
+                out_metrics.0, out_metrics.1, out_metrics.2,
+                APM_RAW_COUNT.load(Ordering::Relaxed)
             ));
         }
     }

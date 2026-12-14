@@ -873,6 +873,10 @@ pub struct StereoConfig {
     pub lsb_depth: u8,
     /// Restore raw stereo PCM if APM/Krisp collapses L/R separation to dual-mono.
     pub apm_stereo_guard: bool,
+    /// Send the raw device PCM to Opus: Discord's APM still runs (speaking detection and levels
+    /// keep working) but its output is replaced with the untouched input, so no high-pass, noise
+    /// suppression, echo cancelling or gain control reaches the encoder.
+    pub raw_pcm: bool,
     /// Enable the native docked overlay UI inside Discord Phoenix.
     pub ui_enabled: bool,
     /// Start the overlay UI collapsed to a compact status pill.
@@ -909,6 +913,7 @@ impl Default for StereoConfig {
             complexity: 10,
             lsb_depth: 24,
             apm_stereo_guard: true,
+            raw_pcm: false,
             ui_enabled: true,
             ui_minimized: true,
             ui_offset_x: 12,
@@ -945,6 +950,7 @@ impl StereoConfig {
              complexity={}\n\
              lsb_depth={}\n\
              apm_stereo_guard={}\n\
+             raw_pcm={}\n\
              ui_enabled={}\n\
              ui_minimized={}\n\
              ui_offset_x={}\n\
@@ -972,6 +978,7 @@ impl StereoConfig {
             self.complexity,
             self.lsb_depth,
             self.apm_stereo_guard,
+            self.raw_pcm,
             self.ui_enabled,
             self.ui_minimized,
             self.ui_offset_x,
@@ -1058,6 +1065,7 @@ impl StereoConfig {
                         }
                     }
                     "apm_stereo_guard" => cfg.apm_stereo_guard = as_bool,
+                    "raw_pcm" => cfg.raw_pcm = as_bool,
                     "ui_enabled" => cfg.ui_enabled = as_bool,
                     "ui_minimized" => cfg.ui_minimized = as_bool,
                     "ui_offset_x" => {
@@ -1256,6 +1264,7 @@ mod tests {
             complexity: 9,
             lsb_depth: 24,
             apm_stereo_guard: false,
+            raw_pcm: true,
             ui_enabled: true,
             ui_minimized: false,
             ui_offset_x: 42,
