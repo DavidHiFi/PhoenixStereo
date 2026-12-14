@@ -126,6 +126,8 @@ static TAP_CH_OFF: AtomicUsize = AtomicUsize::new(0x20);
 static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
 static APM_RAW_COUNT: AtomicU64 = AtomicU64::new(0);
+static APM_GATED_COUNT: AtomicU64 = AtomicU64::new(0);
+static APM_LARGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TAP_DOWNMIX_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -1036,6 +1038,11 @@ unsafe extern "C" fn detour_apm_process_capture(
     let frame_idx = APM_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut raw_stereo = [0.0f32; 1920];
     let raw_pcm = hot.raw_pcm && samples_len <= raw_stereo.len();
+    if hot.raw_pcm && samples_len > raw_stereo.len() && APM_LARGE_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
+        log_line(&format!(
+            "APM raw_pcm: frame len={samples_len} exceeds the raw snapshot, processed audio kept"
+        ));
+    }
     let guard_stereo = !raw_pcm && hot.apm_stereo_guard && is_stereo_buf;
     let mut in_metrics = (0.0f32, 0.0f32, 0.0f32);
 
@@ -1050,12 +1057,21 @@ unsafe extern "C" fn detour_apm_process_capture(
     let mut out_metrics = (0.0f32, 0.0f32, 0.0f32);
     let mut restored = false;
 
+    // Speaking gate: Discord judges speaking from the PCM it is handed, so
+    // returning raw room tone would light the ring while quiet. APM output
+    // near silence means no speech; those frames keep the APM output and
+    // only speech-shaped frames are replaced with the untouched device PCM.
     if raw_pcm {
         // APM has run, so its speaking detection and level meters saw this frame; only its
         // processed PCM is dropped in favour of the untouched device input.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
         out_metrics = stereo_metrics(out_slice);
-        out_slice.copy_from_slice(&raw_stereo[..samples_len]);
+        let apm_peak = out_metrics.0.max(out_metrics.1);
+        if apm_peak >= 0.003 {
+            out_slice.copy_from_slice(&raw_stereo[..samples_len]);
+        } else if APM_GATED_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
+            log_line("APM raw_pcm: quiet frame kept as APM output so speaking stays off");
+        }
         if APM_RAW_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
             log_line(&format!(
                 "APM raw_pcm: bypassing Discord voice processing, encoder gets device PCM (len={samples_len} apm_ch={capture_ch})"
@@ -1068,7 +1084,7 @@ unsafe extern "C" fn detour_apm_process_capture(
         // while keeping the audio unmuted (above silence gate), restore the true stereo PCM.
         if in_metrics.2 > 1e-5
             && out_metrics.2 < in_metrics.2 * 0.05
-            && (out_metrics.0 > 1e-5 || out_metrics.1 > 1e-5)
+            && out_metrics.0.max(out_metrics.1) >= 0.003
         {
             out_slice.copy_from_slice(&raw_stereo[..samples_len]);
             restored = true;
@@ -1084,10 +1100,11 @@ unsafe extern "C" fn detour_apm_process_capture(
             ));
         } else {
             log_line(&format!(
-                "APM [frame={frame_idx}]: ch=2 (apm_ch={capture_ch}) len={samples_len} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total} raw_pcm={raw_pcm} raw_frames={}",
+                "APM [frame={frame_idx}]: ch=2 (apm_ch={capture_ch}) len={samples_len} | in(L={:.4} R={:.4} diff={:.4}) out(L={:.4} R={:.4} diff={:.4}) restored_now={restored} total_restored={restored_total} raw_pcm={raw_pcm} raw_frames={} gated_frames={}",
                 in_metrics.0, in_metrics.1, in_metrics.2,
                 out_metrics.0, out_metrics.1, out_metrics.2,
-                APM_RAW_COUNT.load(Ordering::Relaxed)
+                APM_RAW_COUNT.load(Ordering::Relaxed),
+                APM_GATED_COUNT.load(Ordering::Relaxed)
             ));
         }
     }
