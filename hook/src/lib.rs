@@ -127,6 +127,7 @@ static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
 static APM_RAW_COUNT: AtomicU64 = AtomicU64::new(0);
 static APM_GATED_COUNT: AtomicU64 = AtomicU64::new(0);
+static APM_PREV_QUIET: AtomicBool = AtomicBool::new(true);
 static APM_LARGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TAP_DOWNMIX_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1052,6 +1053,18 @@ unsafe extern "C" fn detour_apm_process_capture(
         in_metrics = stereo_metrics(&raw_stereo[..samples_len]);
     }
 
+    if raw_pcm
+        && APM_PREV_QUIET.load(Ordering::Relaxed)
+        && in_metrics.0.max(in_metrics.1) < 0.05
+    {
+        // APM heard no speech last frame and this frame is quiet: hand APM
+        // silence so its speaking detection stays off as well. A loud frame
+        // always passes untouched, so speech onsets are never clipped.
+        let slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
+        slice.fill(0.0);
+        APM_GATED_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
     let ret = unsafe { orig(out, apm, samples_ptr, samples_len, meta) };
 
     let mut out_metrics = (0.0f32, 0.0f32, 0.0f32);
@@ -1091,6 +1104,8 @@ unsafe extern "C" fn detour_apm_process_capture(
             APM_RESTORED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    APM_PREV_QUIET.store(out_metrics.0.max(out_metrics.1) < 0.003, Ordering::Relaxed);
 
     if (frame_idx == 0 && effective_ch != 2) || (hot.verbose_stats && frame_idx % 300 == 0) {
         let restored_total = APM_RESTORED_COUNT.load(Ordering::Relaxed);
