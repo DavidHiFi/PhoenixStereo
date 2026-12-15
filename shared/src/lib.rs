@@ -22,7 +22,7 @@ pub mod opus {
     pub const OPUS_SIGNAL_MUSIC: usize = 3002;
     pub const MODE_CELT_ONLY: usize = 1002;
     pub const OPUS_APPLICATION_AUDIO: i32 = 2049;
-    /// Fixed maximum Opus stereo bitrate (510 kbps).
+    /// Fixed maximum Opus stereo bitrate (384 kbps).
     pub const FIXED_BITRATE_BPS: u32 = 384_000;
 }
 

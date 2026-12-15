@@ -127,7 +127,52 @@ static APM_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static APM_RESTORED_COUNT: AtomicU64 = AtomicU64::new(0);
 static APM_RAW_COUNT: AtomicU64 = AtomicU64::new(0);
 static APM_GATED_COUNT: AtomicU64 = AtomicU64::new(0);
-static APM_PREV_QUIET: AtomicBool = AtomicBool::new(true);
+static RAW_GATE_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
+static RAW_GATE_HOLD_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+const RAW_GATE_OPEN_PEAK: f32 = 0.01;
+const RAW_GATE_KEEP_PEAK: f32 = 0.003;
+const RAW_GATE_HOLD_SAMPLES: u32 = 48_000 * 400 / 1000;
+const RAW_GATE_ATTACK_SAMPLES: u32 = 48_000 * 5 / 1000;
+const RAW_GATE_RELEASE_SAMPLES: u32 = 48_000 * 60 / 1000;
+
+/// Advances the raw_pcm speaking gate by one APM frame of `frames` samples
+/// per channel and returns the gain at the frame's start and end.
+fn raw_gate_step(apm_peak: f32, frames: u32) -> (f32, f32) {
+    let start = f32::from_bits(RAW_GATE_GAIN_BITS.load(Ordering::Relaxed));
+    let hold = RAW_GATE_HOLD_FRAMES.load(Ordering::Relaxed);
+    let open_now = apm_peak >= RAW_GATE_OPEN_PEAK || (start > 0.0 && apm_peak >= RAW_GATE_KEEP_PEAK);
+    let hold = if open_now { RAW_GATE_HOLD_SAMPLES } else { hold.saturating_sub(frames) };
+    let target = if open_now || hold > 0 { 1.0 } else { 0.0 };
+    let span = if target > start { RAW_GATE_ATTACK_SAMPLES } else { RAW_GATE_RELEASE_SAMPLES };
+    let step = frames as f32 / span as f32;
+    let end = if target > start {
+        (start + step).min(1.0)
+    } else if target < start {
+        (start - step).max(0.0)
+    } else {
+        start
+    };
+    RAW_GATE_GAIN_BITS.store(end.to_bits(), Ordering::Relaxed);
+    RAW_GATE_HOLD_FRAMES.store(hold, Ordering::Relaxed);
+    (start, end)
+}
+
+/// Writes `raw` into `out` with a gain ramped linearly from `start` to `end`.
+fn apply_gain_ramp(out: &mut [f32], raw: &[f32], start: f32, end: f32) {
+    if start == 1.0 && end == 1.0 {
+        out.copy_from_slice(raw);
+        return;
+    }
+    if start == 0.0 && end == 0.0 {
+        out.fill(0.0);
+        return;
+    }
+    let n = out.len() as f32;
+    for (i, (o, r)) in out.iter_mut().zip(raw).enumerate() {
+        *o = r * (start + (end - start) * (i as f32 + 1.0) / n);
+    }
+}
 static APM_LARGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static OPUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TAP_DOWNMIX_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1053,37 +1098,25 @@ unsafe extern "C" fn detour_apm_process_capture(
         in_metrics = stereo_metrics(&raw_stereo[..samples_len]);
     }
 
-    if raw_pcm
-        && APM_PREV_QUIET.load(Ordering::Relaxed)
-        && in_metrics.0.max(in_metrics.1) < 0.05
-    {
-        // APM heard no speech last frame and this frame is quiet: hand APM
-        // silence so its speaking detection stays off as well. A loud frame
-        // always passes untouched, so speech onsets are never clipped.
-        let slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
-        slice.fill(0.0);
-        APM_GATED_COUNT.fetch_add(1, Ordering::Relaxed);
-    }
-
     let ret = unsafe { orig(out, apm, samples_ptr, samples_len, meta) };
 
     let mut out_metrics = (0.0f32, 0.0f32, 0.0f32);
     let mut restored = false;
 
-    // Speaking gate: Discord judges speaking from the PCM it is handed, so
-    // returning raw room tone would light the ring while quiet. APM output
-    // near silence means no speech; those frames keep the APM output and
-    // only speech-shaped frames are replaced with the untouched device PCM.
+    // Speaking gate: Discord judges speaking from the PCM it is handed, so raw
+    // room tone would light the ring. APM's noise-suppressed output decides
+    // whether this is speech; the encoder always gets device PCM scaled by a
+    // smoothly ramped gain, so the stream never jumps between raw and
+    // processed audio and a closed gate is true silence.
     if raw_pcm {
-        // APM has run, so its speaking detection and level meters saw this frame; only its
-        // processed PCM is dropped in favour of the untouched device input.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(samples_ptr, samples_len) };
         out_metrics = stereo_metrics(out_slice);
         let apm_peak = out_metrics.0.max(out_metrics.1);
-        if apm_peak >= 0.003 {
-            out_slice.copy_from_slice(&raw_stereo[..samples_len]);
-        } else if APM_GATED_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
-            log_line("APM raw_pcm: quiet frame kept as APM output so speaking stays off");
+        let frames = (samples_len / effective_ch.max(1) as usize).max(1) as u32;
+        let (start, end) = raw_gate_step(apm_peak, frames);
+        apply_gain_ramp(out_slice, &raw_stereo[..samples_len], start, end);
+        if end == 0.0 {
+            APM_GATED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         if APM_RAW_COUNT.fetch_add(1, Ordering::Relaxed) == 0 {
             log_line(&format!(
@@ -1104,8 +1137,6 @@ unsafe extern "C" fn detour_apm_process_capture(
             APM_RESTORED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
-
-    APM_PREV_QUIET.store(out_metrics.0.max(out_metrics.1) < 0.003, Ordering::Relaxed);
 
     if (frame_idx == 0 && effective_ch != 2) || (hot.verbose_stats && frame_idx % 300 == 0) {
         let restored_total = APM_RESTORED_COUNT.load(Ordering::Relaxed);
