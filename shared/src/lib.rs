@@ -23,7 +23,7 @@ pub mod opus {
     pub const MODE_CELT_ONLY: usize = 1002;
     pub const OPUS_APPLICATION_AUDIO: i32 = 2049;
     /// Fixed maximum Opus stereo bitrate (510 kbps).
-    pub const FIXED_BITRATE_BPS: u32 = 510_000;
+    pub const FIXED_BITRATE_BPS: u32 = 384_000;
 }
 
 /// Minimal x86_64 instruction-length decoder (covering MSVC/LLVM Rust prologues).
@@ -927,7 +927,7 @@ impl StereoConfig {
     pub fn to_ini(&self) -> String {
         format!(
             "# Discord Phoenix Stereo Configuration (by 99f9 - https://github.com/99f9)\n\
-             # Opus bitrate is fixed at 510000 bps (510 kbps)\n\
+             # Opus bitrate is fixed at 384000 bps (384 kbps): the owner's stable ceiling\n\
              enabled={}\n\
              gain_db={}\n\
              boost_hotkey_db={}\n\
